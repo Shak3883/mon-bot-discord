@@ -25,14 +25,17 @@ module.exports = {
 
   async execute(interaction) {
     try {
-      if (interaction.isChatInputCommand()) return handleCommand(interaction);
-      if (interaction.isButton()) return handleButton(interaction);
-      if (interaction.isModalSubmit()) return handleModal(interaction);
-      if (interaction.isStringSelectMenu()) return handleSelectMenu(interaction);
+      // Await each handler so asynchronous command errors reach this catch block.
+      if (interaction.isChatInputCommand()) return await handleCommand(interaction);
+      if (interaction.isButton()) return await handleButton(interaction);
+      if (interaction.isModalSubmit()) return await handleModal(interaction);
+      if (interaction.isStringSelectMenu()) return await handleSelectMenu(interaction);
     } catch (err) {
       console.error('Erreur dans interactionCreate :', err);
-      const errorMessage = { content: '❌ Une erreur est survenue.', ephemeral: true };
-      if (interaction.replied || interaction.deferred) {
+      const errorMessage = { content: '❌ Une erreur est survenue pendant le traitement. Consulte les logs Render pour le détail.', ephemeral: true };
+      if (interaction.deferred) {
+        await interaction.editReply({ content: errorMessage.content }).catch(() => null);
+      } else if (interaction.replied) {
         await interaction.followUp(errorMessage).catch(() => null);
       } else {
         await interaction.reply(errorMessage).catch(() => null);
