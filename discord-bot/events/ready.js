@@ -11,6 +11,8 @@ module.exports = {
 
   async execute(client) {
     console.log(`✅ Connecté en tant que ${client.user.tag}`);
+    const { ActivityType } = require('discord.js');
+client.user.setActivity('Beat a Beast', { type: ActivityType.Watching });
     client.user.setActivity('/ping pour me tester', { type: 3 }); // type 3 = "Regarde"
 
     // Au démarrage : si un ban temporaire ou un giveaway est arrivé à échéance pendant
