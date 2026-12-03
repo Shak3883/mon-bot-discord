@@ -11,6 +11,11 @@ module.exports = {
 
   async execute(client) {
     console.log(`✅ Connecté en tant que ${client.user.tag}`);
+    const body = [...client.commands.values()].map(c => c.data.toJSON());
+await client.application.commands.set([]);
+for (const guild of client.guilds.cache.values()) {
+  try { await guild.commands.set(body); } catch (e) { console.error(e); }
+}
     const { ActivityType } = require('discord.js');
 client.user.setActivity('Beat a Beast', { type: ActivityType.Watching });
     client.user.setActivity('/ping pour me tester', { type: 3 }); // type 3 = "Regarde"
