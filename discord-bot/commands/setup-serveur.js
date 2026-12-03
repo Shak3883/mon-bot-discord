@@ -217,17 +217,19 @@ module.exports = {
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
   async execute(interaction) {
+    // Accuse réception immédiatement : Discord n'affichera pas « L'application ne répond plus ».
+    await interaction.deferReply({ ephemeral: true });
+
     if (!interaction.inGuild()) {
-      return interaction.reply({ content: '❌ Cette commande doit être utilisée dans un serveur.', ephemeral: true });
+      return interaction.editReply('❌ Cette commande doit être utilisée dans un serveur.');
     }
 
     if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
-      return interaction.reply({ content: '❌ Seuls les administrateurs peuvent utiliser cette commande.', ephemeral: true });
+      return interaction.editReply('❌ Seuls les administrateurs peuvent utiliser cette commande.');
     }
 
-    await interaction.deferReply({ ephemeral: true });
-
     try {
+    await interaction.editReply('⏳ Préparation de la structure du serveur…');
     const guild = interaction.guild;
     const botMember = await guild.members.fetchMe().catch(() => null);
     if (!botMember?.permissions.has(PermissionFlagsBits.ManageChannels) || !botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
@@ -248,6 +250,7 @@ module.exports = {
     const roles = {};
 
     // Création ou mise à niveau des 9 rôles du modèle.
+    await interaction.editReply('👑 Création et réglage des 9 rôles…');
     for (const definition of ROLE_DEFINITIONS) {
       let role = guild.roles.cache.find((candidate) =>
         candidate.name === definition.name || definition.aliases.includes(candidate.name),
@@ -292,6 +295,8 @@ module.exports = {
       console.warn('[setup-serveur] Hiérarchie des rôles non réorganisée :', error.message);
       hierarchyMessage = 'Rôles créés, mais Discord n’a pas autorisé leur réorganisation. Vérifie que le rôle du bot est au-dessus des rôles du modèle.';
     }
+
+    await interaction.editReply('🛡️ Rôles prêts. Configuration des permissions…');
 
     const everyoneId = guild.roles.everyone.id;
     const ownerAdmin = [roles.owner.id, roles.admin.id];
@@ -438,11 +443,14 @@ module.exports = {
       return channel;
     }
 
+    let categoriesDone = 0;
     for (const definition of CATEGORY_DEFINITIONS) {
       const category = await getOrCreateCategory(definition);
       for (const channelDefinition of definition.channels) {
         await getOrCreateChannel(category, channelDefinition);
       }
+      categoriesDone += 1;
+      await interaction.editReply(`🏗️ Création des catégories et salons… (${categoriesDone}/${CATEGORY_DEFINITIONS.length})`);
     }
 
     return interaction.editReply(
