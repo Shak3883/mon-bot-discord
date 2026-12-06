@@ -65,18 +65,21 @@ async function handleButton(interaction) {
     const command = interaction.client.commands.get('delete-all');
     if (command?.handleButton) return command.handleButton(interaction);
   }
+  if (interaction.customId.startsWith('gererserv::continue::')) return handleGererServContinueButton(interaction);
 }
 
 async function handleModal(interaction) {
   if (interaction.customId === 'ticket_modal') return createTicketChannel(interaction);
   if (interaction.customId === 'bug_modal') return submitBugReport(interaction);
-  if (interaction.customId.startsWith('gererserv::modal::')) return handleGererServModal(interaction);
+  if (interaction.customId.startsWith('gererserv::search::')) return handleGererServSearchModal(interaction);
+  if (interaction.customId.startsWith('gererserv::modal2::')) return handleGererServModal2(interaction);
 }
 
 async function handleSelectMenu(interaction) {
   if (interaction.customId === 'help_select') return showHelpCategory(interaction);
   if (interaction.customId === 'gererserv::pickguild') return handleGererServPickGuild(interaction);
   if (interaction.customId.startsWith('gererserv::pickaction::')) return handleGererServPickAction(interaction);
+  if (interaction.customId.startsWith('gererserv::ent::')) return handleGererServEntitySelect(interaction);
 }
 
 // --- TICKETS ---
@@ -284,20 +287,42 @@ async function submitBugReport(interaction) {
 }
 
 // --- GERER-SERV (panneau de contrôle à distance, réservé au propriétaire) ---
+//
+// Le propriétaire choisit un serveur, puis une action. Pour chaque "entité" dont
+// l'action a besoin (membre / rôle / salon), on affiche une VRAIE liste à choisir
+// (construite à partir des données du serveur CIBLE, récupérées via le bot),
+// plutôt que de faire taper un nom. S'il y en a trop pour tenir dans la liste
+// (25 maximum, limite de Discord), une option "🔍 Autre" permet de taper un nom/ID.
+//
+// Limite Discord qu'on ne peut pas contourner : on ne peut pas répondre à un
+// formulaire (modal) par un AUTRE formulaire. Donc si la recherche manuelle est
+// utilisée et qu'il reste encore du texte à saisir après, on affiche un bouton
+// "Continuer" qui, lui, peut ouvrir le formulaire suivant.
 
 const GERERSERV_ACTIONS = {
-  role_give: { label: '➕ Donner un rôle', fields: ['membre', 'role'] },
-  role_remove: { label: '➖ Retirer un rôle', fields: ['membre', 'role'] },
-  say: { label: '💬 Envoyer un message (say)', fields: ['salon', 'message'] },
-  dm: { label: '✉️ DM un membre', fields: ['membre', 'message'] },
-  rolesay: { label: '📨 DM tous les membres d\'un rôle', fields: ['role', 'message'] },
-  annonce: { label: '📣 Annonce', fields: ['salon', 'titre', 'texte'] },
-  kick: { label: '👢 Expulser un membre', fields: ['membre', 'raison'] },
-  ban: { label: '🔨 Bannir un membre', fields: ['membre', 'raison'] },
-  purge: { label: '🧹 Purger des messages', fields: ['salon', 'nombre'] },
-  lock: { label: '🔒 Verrouiller un salon', fields: ['salon'] },
-  unlock: { label: '🔓 Déverrouiller un salon', fields: ['salon'] },
+  role_give: { label: '➕ Donner un rôle', entities: ['membre', 'role'], textFields: [] },
+  role_remove: { label: '➖ Retirer un rôle', entities: ['membre', 'role'], textFields: [] },
+  say: { label: '💬 Envoyer un message (say)', entities: ['salon'], textFields: ['message'] },
+  dm: { label: '✉️ DM un membre', entities: ['membre'], textFields: ['message'] },
+  rolesay: { label: '📨 DM tous les membres d\'un rôle', entities: ['role'], textFields: ['message'] },
+  annonce: { label: '📣 Annonce', entities: ['salon'], textFields: ['titre', 'texte'] },
+  kick: { label: '👢 Expulser un membre', entities: ['membre'], textFields: ['raison'] },
+  ban: { label: '🔨 Bannir un membre', entities: ['membre'], textFields: ['raison'] },
+  purge: { label: '🧹 Purger des messages', entities: ['salon'], textFields: ['nombre'] },
+  lock: { label: '🔒 Verrouiller un salon', entities: ['salon'], textFields: [] },
+  unlock: { label: '🔓 Déverrouiller un salon', entities: ['salon'], textFields: [] },
 };
+
+const GERERSERV_FIELD_LABELS = {
+  message: 'Message',
+  titre: 'Titre',
+  texte: 'Texte',
+  raison: 'Raison (optionnel)',
+  nombre: 'Nombre de messages (1 à 100)',
+};
+const GERERSERV_LONG_FIELDS = new Set(['message', 'texte', 'raison']);
+
+const ENTITY_NAMES = { membre: 'le membre', role: 'le rôle', salon: 'le salon' };
 
 function checkOwner(interaction) {
   return interaction.user.id === process.env.OWNER_ID;
@@ -337,31 +362,175 @@ async function handleGererServPickAction(interaction) {
 
   const guildId = interaction.customId.split('::')[2];
   const actionKey = interaction.values[0];
+  if (!GERERSERV_ACTIONS[actionKey]) return;
+
+  return gererServAdvance(interaction, { actionKey, guildId, entityIndex: 0, collected: [] });
+}
+
+// Construit la liste d'options (jusqu'à 24 vrais éléments + 1 option "recherche") pour
+// un type d'entité donné, à partir des VRAIES données du serveur ciblé.
+async function buildEntityOptions(guild, entityType) {
+  if (entityType === 'role') {
+    const roles = [...guild.roles.cache
+      .filter((r) => r.id !== guild.id && !r.managed)
+      .sort((a, b) => b.position - a.position)
+      .values()].slice(0, 24);
+    return [
+      ...roles.map((r) => ({ label: r.name.slice(0, 100), value: r.id })),
+      { label: '🔍 Autre (taper un nom ou ID)', value: 'SEARCH' },
+    ];
+  }
+
+  if (entityType === 'salon') {
+    const channels = [...guild.channels.cache
+      .filter((c) => typeof c.isTextBased === 'function' && c.isTextBased())
+      .sort((a, b) => a.position - b.position)
+      .values()].slice(0, 24);
+    return [
+      ...channels.map((c) => ({ label: `#${c.name}`.slice(0, 100), value: c.id })),
+      { label: '🔍 Autre (taper un nom ou ID)', value: 'SEARCH' },
+    ];
+  }
+
+  // membre
+  await guild.members.fetch().catch(() => null);
+  const members = [...guild.members.cache
+    .filter((m) => !m.user.bot)
+    .sort((a, b) => a.user.username.localeCompare(b.user.username))
+    .values()].slice(0, 24);
+  return [
+    ...members.map((m) => ({ label: m.user.tag.slice(0, 100), value: m.id })),
+    { label: '🔍 Autre (taper un nom ou ID)', value: 'SEARCH' },
+  ];
+}
+
+// Décide quoi afficher ensuite : le menu de la prochaine entité à choisir, un bouton
+// "Continuer" (si on vient d'un formulaire et qu'un AUTRE formulaire doit suivre),
+// le formulaire des derniers champs texte, ou directement le résultat de l'action.
+async function gererServAdvance(interaction, { actionKey, guildId, entityIndex, collected }) {
   const action = GERERSERV_ACTIONS[actionKey];
-  if (!action) return;
+  const guild = await interaction.client.guilds.fetch(guildId).catch(() => null);
+
+  if (!guild) {
+    const payload = { content: '❌ Ce serveur est introuvable (le bot l\'a peut-être quitté entre-temps).', embeds: [], components: [] };
+    return interaction.isModalSubmit() || interaction.isMessageComponent() ? interaction.update(payload) : interaction.reply(payload);
+  }
+
+  // Toutes les entités nécessaires ont été choisies.
+  if (entityIndex >= action.entities.length) {
+    if (action.textFields.length > 0) {
+      if (interaction.isModalSubmit()) {
+        // On ne peut pas enchaîner formulaire → formulaire : on passe par un bouton.
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`gererserv::continue::${actionKey}::${guildId}::${collected.join(',')}`)
+            .setLabel('Continuer')
+            .setStyle(ButtonStyle.Primary),
+        );
+        return interaction.update({ content: '✅ Sélection faite. Clique pour saisir les derniers détails.', components: [row] });
+      }
+      return showGererServTextModal(interaction, actionKey, guildId, collected);
+    }
+    return executeGererServAction(interaction, { guild, actionKey, collected, fields: {} });
+  }
+
+  const entityType = action.entities[entityIndex];
+  const options = await buildEntityOptions(guild, entityType);
+
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(`gererserv::ent::${actionKey}::${guildId}::${entityIndex}::${collected.join(',')}`)
+    .setPlaceholder(`Choisis ${entityType === 'membre' ? 'un membre' : entityType === 'role' ? 'un rôle' : 'un salon'}...`)
+    .addOptions(options);
+
+  const row = new ActionRowBuilder().addComponents(menu);
+  const payload = {
+    content: `🎯 **${guild.name}** — ${action.label}\nÉtape ${entityIndex + 1}/${action.entities.length} : choisis ${ENTITY_NAMES[entityType]} concerné.`,
+    components: [row],
+  };
+
+  return interaction.update(payload);
+}
+
+async function handleGererServEntitySelect(interaction) {
+  if (!checkOwner(interaction)) {
+    return interaction.reply({ content: '❌ Réservé au propriétaire du bot.', ephemeral: true });
+  }
+
+  const [, , actionKey, guildId, entityIndexStr, collectedCSV] = interaction.customId.split('::');
+  const entityIndex = Number(entityIndexStr);
+  const collected = collectedCSV ? collectedCSV.split(',') : [];
+  const chosen = interaction.values[0];
+
+  if (chosen === 'SEARCH') {
+    const action = GERERSERV_ACTIONS[actionKey];
+    const entityType = action.entities[entityIndex];
+    const modal = new ModalBuilder()
+      .setCustomId(`gererserv::search::${actionKey}::${guildId}::${entityIndex}::${collected.join(',')}`)
+      .setTitle('Recherche manuelle');
+    const input = new TextInputBuilder()
+      .setCustomId('query')
+      .setLabel(
+        entityType === 'membre' ? 'Nom, pseudo ou ID du membre' : entityType === 'role' ? 'Nom ou ID du rôle' : 'Nom ou ID du salon',
+      )
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true);
+    modal.addComponents(new ActionRowBuilder().addComponents(input));
+    return interaction.showModal(modal);
+  }
+
+  return gererServAdvance(interaction, { actionKey, guildId, entityIndex: entityIndex + 1, collected: [...collected, chosen] });
+}
+
+async function handleGererServSearchModal(interaction) {
+  if (!checkOwner(interaction)) {
+    return interaction.reply({ content: '❌ Réservé au propriétaire du bot.', ephemeral: true });
+  }
+
+  const [, , actionKey, guildId, entityIndexStr, collectedCSV] = interaction.customId.split('::');
+  const entityIndex = Number(entityIndexStr);
+  const collected = collectedCSV ? collectedCSV.split(',') : [];
+  const action = GERERSERV_ACTIONS[actionKey];
+  const entityType = action.entities[entityIndex];
+  const query = interaction.fields.getTextInputValue('query');
+
+  const guild = await interaction.client.guilds.fetch(guildId).catch(() => null);
+  if (!guild) return interaction.update({ content: '❌ Serveur introuvable.', components: [] });
+
+  let found = null;
+  if (entityType === 'membre') found = await resolveMember(guild, query);
+  else if (entityType === 'role') found = resolveRole(guild, query);
+  else found = resolveChannel(guild, query);
+
+  if (!found) {
+    return interaction.update({ content: `❌ Rien trouvé pour "${query}". Relance \`/gerer-serv\` pour réessayer.`, components: [] });
+  }
+
+  return gererServAdvance(interaction, { actionKey, guildId, entityIndex: entityIndex + 1, collected: [...collected, found.id] });
+}
+
+async function handleGererServContinueButton(interaction) {
+  if (!checkOwner(interaction)) {
+    return interaction.reply({ content: '❌ Réservé au propriétaire du bot.', ephemeral: true });
+  }
+
+  const [, , actionKey, guildId, collectedCSV] = interaction.customId.split('::');
+  const collected = collectedCSV ? collectedCSV.split(',') : [];
+  return showGererServTextModal(interaction, actionKey, guildId, collected);
+}
+
+async function showGererServTextModal(interaction, actionKey, guildId, collected) {
+  const action = GERERSERV_ACTIONS[actionKey];
 
   const modal = new ModalBuilder()
-    .setCustomId(`gererserv::modal::${actionKey}::${guildId}`)
+    .setCustomId(`gererserv::modal2::${actionKey}::${guildId}::${collected.join(',')}`)
     .setTitle(action.label.replace(/^\p{Emoji}\s*/u, '').slice(0, 45));
 
-  const FIELD_LABELS = {
-    membre: 'Membre (ID, @mention ou pseudo)',
-    role: 'Rôle (nom exact ou ID)',
-    salon: 'Salon (nom ou ID)',
-    message: 'Message',
-    titre: 'Titre',
-    texte: 'Texte',
-    raison: 'Raison (optionnel)',
-    nombre: 'Nombre de messages (1 à 100)',
-  };
-  const LONG_FIELDS = new Set(['message', 'texte', 'raison']);
-
-  const rows = action.fields.map((fieldName) =>
+  const rows = action.textFields.map((fieldName) =>
     new ActionRowBuilder().addComponents(
       new TextInputBuilder()
         .setCustomId(fieldName)
-        .setLabel(FIELD_LABELS[fieldName] || fieldName)
-        .setStyle(LONG_FIELDS.has(fieldName) ? TextInputStyle.Paragraph : TextInputStyle.Short)
+        .setLabel(GERERSERV_FIELD_LABELS[fieldName] || fieldName)
+        .setStyle(GERERSERV_LONG_FIELDS.has(fieldName) ? TextInputStyle.Paragraph : TextInputStyle.Short)
         .setRequired(fieldName !== 'raison'),
     ),
   );
@@ -370,134 +539,147 @@ async function handleGererServPickAction(interaction) {
   await interaction.showModal(modal);
 }
 
-async function handleGererServModal(interaction) {
+async function handleGererServModal2(interaction) {
   if (!checkOwner(interaction)) {
     return interaction.reply({ content: '❌ Réservé au propriétaire du bot.', ephemeral: true });
   }
 
-  const [, , actionKey, guildId] = interaction.customId.split('::');
-  await interaction.deferReply({ ephemeral: true });
+  const [, , actionKey, guildId, collectedCSV] = interaction.customId.split('::');
+  const collected = collectedCSV ? collectedCSV.split(',') : [];
+  const action = GERERSERV_ACTIONS[actionKey];
 
   const guild = await interaction.client.guilds.fetch(guildId).catch(() => null);
-  if (!guild) {
-    return interaction.editReply('❌ Ce serveur est introuvable (le bot l\'a peut-être quitté entre-temps).');
+  if (!guild) return interaction.update({ content: '❌ Serveur introuvable.', components: [] });
+
+  const fields = {};
+  for (const name of action.textFields) {
+    try {
+      fields[name] = interaction.fields.getTextInputValue(name);
+    } catch {
+      fields[name] = '';
+    }
   }
 
-  const get = (name) => {
-    try {
-      return interaction.fields.getTextInputValue(name);
-    } catch {
-      return null;
-    }
-  };
+  return executeGererServAction(interaction, { guild, actionKey, collected, fields });
+}
+
+// Exécute réellement l'action sur le serveur ciblé, avec les entités déjà choisies
+// (IDs, dans l'ordre de action.entities) et les éventuels champs texte du formulaire.
+async function executeGererServAction(interaction, { guild, actionKey, collected, fields }) {
+  await interaction.deferUpdate();
 
   try {
+    let resultText;
+
     switch (actionKey) {
       case 'role_give':
       case 'role_remove': {
-        const member = await resolveMember(guild, get('membre'));
-        if (!member) return interaction.editReply('❌ Membre introuvable sur ce serveur.');
-        const role = resolveRole(guild, get('role'));
-        if (!role) return interaction.editReply('❌ Rôle introuvable sur ce serveur.');
-
+        const member = await guild.members.fetch(collected[0]).catch(() => null);
+        const role = guild.roles.cache.get(collected[1]);
+        if (!member || !role) { resultText = '❌ Membre ou rôle introuvable (a peut-être été supprimé entre-temps).'; break; }
         if (actionKey === 'role_give') {
           await member.roles.add(role);
-          return interaction.editReply(`✅ Rôle **${role.name}** donné à **${member.user.tag}** sur **${guild.name}**.`);
+          resultText = `✅ Rôle **${role.name}** donné à **${member.user.tag}** sur **${guild.name}**.`;
+        } else {
+          await member.roles.remove(role);
+          resultText = `✅ Rôle **${role.name}** retiré à **${member.user.tag}** sur **${guild.name}**.`;
         }
-        await member.roles.remove(role);
-        return interaction.editReply(`✅ Rôle **${role.name}** retiré à **${member.user.tag}** sur **${guild.name}**.`);
+        break;
       }
 
       case 'say': {
-        const channel = resolveChannel(guild, get('salon'));
-        if (!channel?.isTextBased?.()) return interaction.editReply('❌ Salon introuvable (ou ce n\'est pas un salon textuel).');
-        await channel.send(get('message'));
-        return interaction.editReply(`✅ Message envoyé dans #${channel.name} sur **${guild.name}**.`);
+        const channel = guild.channels.cache.get(collected[0]);
+        if (!channel?.isTextBased?.()) { resultText = '❌ Ce salon n\'existe plus ou n\'est pas textuel.'; break; }
+        await channel.send(fields.message);
+        resultText = `✅ Message envoyé dans #${channel.name} sur **${guild.name}**.`;
+        break;
       }
 
       case 'dm': {
-        const member = await resolveMember(guild, get('membre'));
-        if (!member) return interaction.editReply('❌ Membre introuvable sur ce serveur.');
-        await member.send(get('message')).catch(() => {
-          throw new Error('DM_FERME');
-        });
-        return interaction.editReply(`✅ DM envoyé à **${member.user.tag}**.`);
+        const member = await guild.members.fetch(collected[0]).catch(() => null);
+        if (!member) { resultText = '❌ Membre introuvable.'; break; }
+        try {
+          await member.send(fields.message);
+          resultText = `✅ DM envoyé à **${member.user.tag}**.`;
+        } catch {
+          resultText = `❌ Impossible d'envoyer le DM à **${member.user.tag}** (ses messages privés sont fermés).`;
+        }
+        break;
       }
 
       case 'rolesay': {
-        const role = resolveRole(guild, get('role'));
-        if (!role) return interaction.editReply('❌ Rôle introuvable sur ce serveur.');
+        const role = guild.roles.cache.get(collected[0]);
+        if (!role) { resultText = '❌ Rôle introuvable.'; break; }
         await guild.members.fetch();
         let success = 0;
         let failed = 0;
         for (const member of role.members.values()) {
           if (member.user.bot) continue;
           try {
-            await member.send(get('message'));
+            await member.send(fields.message);
             success += 1;
           } catch {
             failed += 1;
           }
           await new Promise((resolve) => setTimeout(resolve, 300));
         }
-        return interaction.editReply(`✅ Envoyé à ${success} membre(s) du rôle **${role.name}**${failed ? ` (❌ ${failed} DM fermés)` : ''}.`);
+        resultText = `✅ Envoyé à ${success} membre(s) du rôle **${role.name}**${failed ? ` (❌ ${failed} DM fermés)` : ''}.`;
+        break;
       }
 
       case 'annonce': {
-        const channel = resolveChannel(guild, get('salon'));
-        if (!channel?.isTextBased?.()) return interaction.editReply('❌ Salon introuvable (ou ce n\'est pas un salon textuel).');
-        const embed = new EmbedBuilder()
-          .setColor(0x5865f2)
-          .setTitle(`📣 ${get('titre')}`)
-          .setDescription(get('texte'))
-          .setTimestamp();
+        const channel = guild.channels.cache.get(collected[0]);
+        if (!channel?.isTextBased?.()) { resultText = '❌ Ce salon n\'existe plus ou n\'est pas textuel.'; break; }
+        const embed = new EmbedBuilder().setColor(0x5865f2).setTitle(`📣 ${fields.titre}`).setDescription(fields.texte).setTimestamp();
         await channel.send({ embeds: [embed] });
-        return interaction.editReply(`✅ Annonce postée dans #${channel.name} sur **${guild.name}**.`);
+        resultText = `✅ Annonce postée dans #${channel.name} sur **${guild.name}**.`;
+        break;
       }
 
       case 'kick': {
-        const member = await resolveMember(guild, get('membre'));
-        if (!member) return interaction.editReply('❌ Membre introuvable sur ce serveur.');
-        if (!member.kickable) return interaction.editReply('❌ Je ne peux pas expulser ce membre (rôle trop élevé ou droits insuffisants).');
-        await member.kick(get('raison') || 'Aucune raison fournie (via /gerer-serv)');
-        return interaction.editReply(`✅ **${member.user.tag}** expulsé de **${guild.name}**.`);
+        const member = await guild.members.fetch(collected[0]).catch(() => null);
+        if (!member) { resultText = '❌ Membre introuvable.'; break; }
+        if (!member.kickable) { resultText = '❌ Je ne peux pas expulser ce membre (rôle trop élevé ou droits insuffisants).'; break; }
+        await member.kick(fields.raison || 'Aucune raison fournie (via /gerer-serv)');
+        resultText = `✅ **${member.user.tag}** expulsé de **${guild.name}**.`;
+        break;
       }
 
       case 'ban': {
-        const member = await resolveMember(guild, get('membre'));
-        if (!member) return interaction.editReply('❌ Membre introuvable sur ce serveur.');
-        if (!member.bannable) return interaction.editReply('❌ Je ne peux pas bannir ce membre (rôle trop élevé ou droits insuffisants).');
-        await member.ban({ reason: get('raison') || 'Aucune raison fournie (via /gerer-serv)' });
-        return interaction.editReply(`✅ **${member.user.tag}** banni de **${guild.name}**.`);
+        const member = await guild.members.fetch(collected[0]).catch(() => null);
+        if (!member) { resultText = '❌ Membre introuvable.'; break; }
+        if (!member.bannable) { resultText = '❌ Je ne peux pas bannir ce membre (rôle trop élevé ou droits insuffisants).'; break; }
+        await member.ban({ reason: fields.raison || 'Aucune raison fournie (via /gerer-serv)' });
+        resultText = `✅ **${member.user.tag}** banni de **${guild.name}**.`;
+        break;
       }
 
       case 'purge': {
-        const channel = resolveChannel(guild, get('salon'));
-        if (!channel?.isTextBased?.()) return interaction.editReply('❌ Salon introuvable (ou ce n\'est pas un salon textuel).');
-        const amount = Math.min(100, Math.max(1, parseInt(get('nombre'), 10) || 0));
-        if (!amount) return interaction.editReply('❌ Nombre invalide.');
+        const channel = guild.channels.cache.get(collected[0]);
+        if (!channel?.isTextBased?.()) { resultText = '❌ Ce salon n\'existe plus ou n\'est pas textuel.'; break; }
+        const amount = Math.min(100, Math.max(1, parseInt(fields.nombre, 10) || 0));
+        if (!amount) { resultText = '❌ Nombre invalide.'; break; }
         const deleted = await channel.bulkDelete(amount, true).catch(() => null);
-        return interaction.editReply(`✅ ${deleted ? deleted.size : 0} message(s) supprimé(s) dans #${channel.name}.`);
+        resultText = `✅ ${deleted ? deleted.size : 0} message(s) supprimé(s) dans #${channel.name}.`;
+        break;
       }
 
       case 'lock':
       case 'unlock': {
-        const channel = resolveChannel(guild, get('salon'));
-        if (!channel) return interaction.editReply('❌ Salon introuvable.');
-        await channel.permissionOverwrites.edit(guild.roles.everyone, {
-          SendMessages: actionKey === 'lock' ? false : null,
-        });
-        return interaction.editReply(`✅ #${channel.name} ${actionKey === 'lock' ? 'verrouillé' : 'déverrouillé'} sur **${guild.name}**.`);
+        const channel = guild.channels.cache.get(collected[0]);
+        if (!channel) { resultText = '❌ Ce salon n\'existe plus.'; break; }
+        await channel.permissionOverwrites.edit(guild.roles.everyone, { SendMessages: actionKey === 'lock' ? false : null });
+        resultText = `✅ #${channel.name} ${actionKey === 'lock' ? 'verrouillé' : 'déverrouillé'} sur **${guild.name}**.`;
+        break;
       }
 
       default:
-        return interaction.editReply('❌ Action inconnue.');
+        resultText = '❌ Action inconnue.';
     }
+
+    await interaction.editReply({ content: resultText, components: [] });
   } catch (err) {
-    if (err.message === 'DM_FERME') {
-      return interaction.editReply('❌ Impossible d\'envoyer le DM (ses messages privés sont fermés).');
-    }
     console.error('[gerer-serv] Erreur :', err);
-    return interaction.editReply('❌ Une erreur est survenue pendant l\'exécution de cette action.');
+    await interaction.editReply({ content: '❌ Une erreur est survenue pendant l\'exécution de cette action.', components: [] }).catch(() => null);
   }
 }
