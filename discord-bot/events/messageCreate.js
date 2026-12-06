@@ -77,23 +77,34 @@ module.exports = {
     // Les modérateurs (droit "Gérer les messages") ne sont pas soumis à l'anti-spam ni au filtre de liens.
     if (member.permissions.has('ManageMessages')) return;
 
-    // --- Filtre de liens (uniquement si au moins un domaine a été autorisé via /config) ---
-    if (settings.allowedLinks.length > 0) {
+    // --- Filtre de liens ---
+    // Deux listes indépendantes, configurables avec /config :
+    //  - liste noire (blockedLinks) : ces domaines précis sont TOUJOURS supprimés.
+    //  - liste blanche (allowedLinks) : si elle contient au moins un domaine, SEULS ceux-là
+    //    sont autorisés (tout le reste est supprimé). Si elle est vide, pas de restriction
+    //    générale (à part la liste noire).
+    if (settings.allowedLinks.length > 0 || settings.blockedLinks.length > 0) {
       const foundDomains = [...message.content.matchAll(LINK_REGEX)].map((m) => m[1].toLowerCase());
-      const hasDisallowedLink = foundDomains.some(
-        (domain) => !settings.allowedLinks.some((allowed) => domain === allowed || domain.endsWith(`.${allowed}`)),
-      );
 
-      if (hasDisallowedLink) {
+      const matchesList = (domain, list) => list.some((d) => domain === d || domain.endsWith(`.${d}`));
+
+      const blockedDomain = foundDomains.find((domain) => matchesList(domain, settings.blockedLinks));
+      const whitelistViolation =
+        settings.allowedLinks.length > 0 && foundDomains.some((domain) => !matchesList(domain, settings.allowedLinks));
+
+      if (blockedDomain || whitelistViolation) {
         await message.delete().catch(() => null);
-        const warning = await message.channel
-          .send(`🚫 ${member}, les liens ne sont pas autorisés ici (sauf : ${settings.allowedLinks.join(', ')}).`)
-          .catch(() => null);
+
+        const reasonText = blockedDomain
+          ? `le domaine **${blockedDomain}** est bloqué ici`
+          : `seuls ces domaines sont autorisés : ${settings.allowedLinks.join(', ')}`;
+
+        const warning = await message.channel.send(`🚫 ${member}, ${reasonText}.`).catch(() => null);
         if (warning) setTimeout(() => warning.delete().catch(() => null), 8000);
 
         await sendModLog(message.client, {
           guildId: message.guild.id,
-          action: '🔗 Lien non autorisé supprimé',
+          action: blockedDomain ? '🔗 Lien bloqué supprimé' : '🔗 Lien non autorisé supprimé',
           target: `${message.author.tag} (${message.author.id})`,
           moderator: 'Automatique (filtre de liens)',
           reason: message.content.slice(0, 200),
