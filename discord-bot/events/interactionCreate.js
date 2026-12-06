@@ -20,6 +20,7 @@ const { findOpenTicketChannel, createTicket, getTicket, removeTicket } = require
 const { addParticipant, getGiveaway } = require('../utils/giveawayStore');
 const { sendModLog } = require('../utils/modLog');
 const { resolveMember, resolveRole, resolveChannel } = require('../utils/resolve');
+const aiActions = require('../utils/aiActions');
 
 module.exports = {
   name: 'interactionCreate',
@@ -56,6 +57,9 @@ async function handleCommand(interaction) {
 }
 
 async function handleButton(interaction) {
+  if (interaction.customId.startsWith('ai_action_confirm:') || interaction.customId.startsWith('ai_action_cancel:')) {
+    return aiActions.handleButton(interaction);
+  }
   if (interaction.customId === 'ticket_open') return openTicketModal(interaction);
   if (interaction.customId === 'ticket_close') return closeTicket(interaction);
   if (interaction.customId === 'giveaway_enter') return enterGiveaway(interaction);
