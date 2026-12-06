@@ -100,6 +100,18 @@ module.exports = {
     )
     .addSubcommand((sub) =>
       sub
+        .setName('lien-bloquer')
+        .setDescription('Bloque un nom de domaine précis (toujours supprimé, même sans liste blanche active)')
+        .addStringOption((opt) => opt.setName('domaine').setDescription('ex: site-arnaque.com').setRequired(true)),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('lien-debloquer')
+        .setDescription('Retire un domaine de la liste noire')
+        .addStringOption((opt) => opt.setName('domaine').setDescription('ex: site-arnaque.com').setRequired(true)),
+    )
+    .addSubcommand((sub) =>
+      sub
         .setName('boutique-ajouter')
         .setDescription('Ajoute un rôle achetable avec /boutique')
         .addRoleOption((opt) => opt.setName('role').setDescription('Le rôle à vendre').setRequired(true))
@@ -135,7 +147,14 @@ module.exports = {
           { name: 'Salon suggestions', value: fmt(s.suggestionsChannelId), inline: true },
           { name: 'Salon bugs', value: fmt(s.bugsChannelId), inline: true },
           { name: 'Âge minimum compte', value: s.minAccountAgeMs ? `${Math.round(s.minAccountAgeMs / 86400000)} jour(s)` : '❌ désactivé', inline: true },
-          { name: 'Liens autorisés', value: s.allowedLinks.length ? s.allowedLinks.join(', ') : 'Aucun filtre actif' },
+          {
+            name: 'Liste blanche de liens',
+            value: s.allowedLinks.length ? `Seuls ces domaines sont autorisés : ${s.allowedLinks.join(', ')}` : 'Désactivée (tous les liens sont autorisés, sauf liste noire ci-dessous)',
+          },
+          {
+            name: 'Liste noire de liens',
+            value: s.blockedLinks.length ? s.blockedLinks.join(', ') : 'Vide',
+          },
           {
             name: 'Boutique',
             value: s.shopRoles.length ? s.shopRoles.map((r) => `<@&${r.roleId}> — ${r.price} 🪙`).join('\n') : 'Vide',
@@ -220,6 +239,22 @@ module.exports = {
       const s = getSettings(guildId);
       updateSettings(guildId, { allowedLinks: s.allowedLinks.filter((d) => d !== domain) });
       return interaction.reply({ content: `✅ Le domaine **${domain}** a été retiré de la liste autorisée.`, ephemeral: true });
+    }
+
+    if (sub === 'lien-bloquer') {
+      const domain = interaction.options.getString('domaine').toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '');
+      const s = getSettings(guildId);
+      if (!s.blockedLinks.includes(domain)) {
+        updateSettings(guildId, { blockedLinks: [...s.blockedLinks, domain] });
+      }
+      return interaction.reply({ content: `✅ Le domaine **${domain}** est maintenant bloqué (toujours supprimé des messages).`, ephemeral: true });
+    }
+
+    if (sub === 'lien-debloquer') {
+      const domain = interaction.options.getString('domaine').toLowerCase();
+      const s = getSettings(guildId);
+      updateSettings(guildId, { blockedLinks: s.blockedLinks.filter((d) => d !== domain) });
+      return interaction.reply({ content: `✅ Le domaine **${domain}** a été retiré de la liste noire.`, ephemeral: true });
     }
 
     if (sub === 'boutique-ajouter') {
