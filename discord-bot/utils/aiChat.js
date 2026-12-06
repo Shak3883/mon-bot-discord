@@ -1,0 +1,415 @@
+// utils/aiChat.js
+// Conversation persistante par salon : après une mention ou /ia parler,
+// les membres peuvent continuer à écrire sans répéter le nom de C0dBot.
+// Les actions ne sont demandées au modèle que si le message ressemble clairement
+// à une demande d'action, afin qu'un simple « coucou » reste une conversation normale.
+
+const ai = require('./ai');
+const aiControl = require('./aiControl');
+const aiActions = require('./aiActions');
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeText(value) {
+  return String(value || '')
+    .toLocaleLowerCase('fr')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}#@_-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hasWholePhrase(haystack, phrase) {
+  const h = ` ${normalizeText(haystack)} `;
+  const p = ` ${normalizeText(phrase)} `;
+  return Boolean(phrase) && h.includes(p);
+}
+
+function hasBotName(content, botName) {
+  if (!content || !botName) return false;
+  const escaped = escapeRegex(botName);
+  return new RegExp(`(^|[^\\p{L}\\p{N}_])${escaped}(?=$|[^\\p{L}\\p{N}_])`, 'iu').test(content);
+}
+
+function removeBotAddressing(content, botId, botName) {
+  const mention = new RegExp(`<@!?${botId}>`, 'g');
+  const name = new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegex(botName)}(?=$|[^\\p{L}\\p{N}_])`, 'giu');
+  return String(content || '')
+    .replace(mention, ' ')
+    .replace(name, '$1 ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[,;:!?.-]+\s*/, '');
+}
+
+function isStopPhrase(text) {
+  return /^(?:stop|arr[eê]te(?:[- ]toi| de parler)?|tais[- ]toi|ne r[eé]ponds plus|fin de conversation|on arr[eê]te|c'est bon)[.!\s]*$/i.test(String(text || '').trim());
+}
+
+function isActionRequest(text) {
+  const value = normalizeText(text);
+  if (!value) return false;
+
+  // Une demande d'information reste une discussion, sauf si l'utilisateur formule
+  // malgré tout un ordre clair d'exécution (« crée-moi ... », « fais ... »).
+  const asksForExplanation = /\b(comment|explique|expliquer|c'est quoi|qu'est ce que|pourquoi|comment faire|comment on fait|exemple|idee|conseil)\b/.test(value);
+  const asksForExample = /\b(donne moi|donne-moi)\s+(?:un|une|des)\s+(?:exemple|idee|conseil|astuce|explication)/.test(value);
+  if (asksForExample) return false;
+
+  const actionVerb = /\b(cree|crees|creer|ajoute|ajoutes|ajouter|donne|donnes|donner|attribue|attribues|attribuer|envoie|envoies|envoyer|poste|postes|poster|publie|publies|publier|dis|dire|ecris|ecrire|regle|regles|regler|mets|mettre|active|actives|activer|desactive|desactives|desactiver|configure|configures|configurer|change|changes|changer)\b/;
+  const actionTarget = /\b(salon|channel|categorie|role|message|texte|annonce|bonjour|salut|bienvenue|mode lent|slowmode)\b/;
+  const startsWithCommand = /^(?:c0dbot[, ]*)?(?:cree|crees|creer|ajoute|ajoutes|ajouter|donne|donnes|donner|attribue|attribues|attribuer|envoie|envoies|envoyer|poste|postes|poster|publie|publies|publier|dis|dire|ecris|ecrire|regle|regles|regler|mets|mettre|active|actives|activer|desactive|desactives|desactiver|configure|configures|configurer|change|changes|changer)\b/.test(value);
+  const politeOrder = /\b(?:peux[- ]tu|pourrais[- ]tu|tu peux|je veux que tu|j'aimerais que tu|je voudrais que tu|est[- ]ce que tu peux)\b.{0,100}\b(?:cree|crees|creer|ajoute|ajoutes|ajouter|donne|donnes|donner|attribue|attribues|attribuer|envoie|envoies|envoyer|poste|postes|poster|publie|publies|publier|dis|dire|ecris|ecrire|regle|regles|regler|mets|mettre|active|actives|activer|desactive|desactives|desactiver|configure|configures|configurer|change|changes|changer)\b/.test(value);
+  const explicitExecution = /\b(?:fais moi|fais-moi|execute|effectue|realise)\b.{0,100}\b(?:salon|channel|categorie|role|message|texte|annonce|mode lent|slowmode)\b/.test(value);
+
+  if (asksForExplanation && !startsWithCommand && !explicitExecution) return false;
+  return actionVerb.test(value) && actionTarget.test(value) && (startsWithCommand || politeOrder || explicitExecution);
+}
+
+function getTextChannels(guild) {
+  return [...guild.channels.cache.values()]
+    .filter((channel) => channel.guildId === guild.id && channel.isTextBased?.() && !channel.isThread?.() && typeof channel.send === 'function');
+}
+
+function findTargetChannel(message) {
+  const content = normalizeText(message.content);
+  if (/\b(dans ce salon|dans le salon actuel|ici|ici meme)\b/.test(content)) {
+    return { channel: message.channel, ambiguous: false, specified: true };
+  }
+
+  const mentioned = [...message.mentions.channels.values()]
+    .filter((channel) => channel.guildId === message.guild.id && channel.isTextBased?.() && !channel.isThread?.() && typeof channel.send === 'function');
+  if (mentioned.length === 1) return { channel: mentioned[0], ambiguous: false, specified: true };
+  if (mentioned.length > 1) return { channel: null, ambiguous: true, specified: true };
+
+  const channels = getTextChannels(message.guild);
+  const matches = channels.filter((channel) => {
+    const name = normalizeText(channel.name.replace(/-/g, ' '));
+    const slug = normalizeText(channel.name);
+    if (!name || name.length < 2) return false;
+    // Un nom de salon n'est considéré comme une destination que s'il est précédé
+    // d'un repère de destination (« dans », « sur », « au salon ») ou d'un #.
+    const destinationPhrases = [
+      `#${slug}`,
+      `dans ${name}`,
+      `dans le salon ${name}`,
+      `dans la categorie ${name}`,
+      `dans le channel ${name}`,
+      `au salon ${name}`,
+      `sur ${name}`,
+      `vers ${name}`,
+      `a ${name}`,
+    ];
+    return destinationPhrases.some((phrase) => content.includes(phrase));
+  });
+
+  if (matches.length === 1) return { channel: matches[0], ambiguous: false, specified: true };
+  if (matches.length > 1) {
+    const longest = Math.max(...matches.map((channel) => normalizeText(channel.name).length));
+    const best = matches.filter((channel) => normalizeText(channel.name).length === longest);
+    if (best.length === 1) return { channel: best[0], ambiguous: false, specified: true };
+    return { channel: null, ambiguous: true, specified: true };
+  }
+
+  const specified = /\b(dans|sur|vers|au|dans le|dans la)\s+(?:salon|channel|#)/.test(content)
+    || /\b(dans|sur|vers)\s+#/.test(content);
+  return { channel: null, ambiguous: false, specified };
+}
+
+const memberSnapshotCache = new Map();
+const MEMBER_SNAPSHOT_TTL_MS = 10 * 60 * 1000;
+
+async function getGuildMemberSnapshot(guild) {
+  const cached = memberSnapshotCache.get(guild.id);
+  if (cached && Date.now() - cached.at < MEMBER_SNAPSHOT_TTL_MS) {
+    const merged = new Map(cached.members.map((member) => [member.id, member]));
+    for (const member of guild.members.cache.values()) {
+      if (!member.user.bot) merged.set(member.id, member);
+    }
+    const currentIds = new Set(guild.members.cache.keys());
+    return [...merged.values()].filter((member) => currentIds.has(member.id));
+  }
+
+  let members = [...guild.members.cache.values()];
+  // Pour les petits serveurs, récupère la liste complète une fois toutes les 10 minutes.
+  // Sur les grands serveurs, on évite un fetch massif et on utilise le cache + les mentions.
+  if (Number(guild.memberCount || 0) <= 1500 && members.length < Number(guild.memberCount || 0)) {
+    try {
+      const fetched = await guild.members.fetch();
+      members = [...fetched.values()];
+    } catch (error) {
+      console.warn(`[ia] Liste des membres non récupérée sur ${guild.id} : ${error.message}`);
+    }
+  }
+
+  members = members.filter((member) => !member.user.bot);
+  memberSnapshotCache.set(guild.id, { at: Date.now(), members });
+  return members;
+}
+
+async function collectMembers(message) {
+  const guild = message.guild;
+  const content = normalizeText(message.content);
+  const members = await getGuildMemberSnapshot(guild);
+  const explicitIds = [...message.mentions.users.values()]
+    .filter((user) => user.id !== message.client.user.id)
+    .map((user) => user.id);
+
+  const matches = [];
+  for (const member of members) {
+    if (member.id === message.author.id) continue;
+    if (explicitIds.includes(member.id)) {
+      matches.push({ member, matchedBy: 'mention', length: 1000 });
+      continue;
+    }
+
+    const fullNames = [member.displayName, member.user.globalName, member.user.username]
+      .filter(Boolean)
+      .map(normalizeText);
+    const firstNames = fullNames.map((name) => name.split(/[\s_.-]+/)[0]);
+    const aliases = [...new Set([...fullNames, ...firstNames])]
+      .filter((name) => name.length >= 2);
+    const matchedAlias = aliases
+      .filter((name) => hasWholePhrase(content, name))
+      .sort((a, b) => b.length - a.length)[0];
+    if (matchedAlias) matches.push({ member, matchedBy: 'name', length: matchedAlias.length });
+  }
+
+  const explicit = matches.filter((item) => item.matchedBy === 'mention');
+  let targetCandidates = explicit;
+  if (!explicit.length && matches.length) {
+    const longest = Math.max(...matches.map((item) => item.length));
+    targetCandidates = matches.filter((item) => item.length === longest);
+  }
+  const uniqueTargetIds = [...new Set(targetCandidates.map((item) => item.member.id))];
+
+  // Inclut les personnes pertinentes, l'auteur et quelques membres en cache pour que
+  // l'IA reconnaisse les noms réellement présents sur le serveur sans en inventer.
+  const relevant = new Map();
+  for (const item of matches) relevant.set(item.member.id, item.member);
+  const author = guild.members.cache.get(message.author.id);
+  if (author) relevant.set(author.id, author);
+  if (relevant.size < 25) {
+    for (const member of members) {
+      if (relevant.size >= 25) break;
+      relevant.set(member.id, member);
+    }
+  }
+
+  const roster = [...relevant.values()].slice(0, 35).map((member) => {
+    const roleNames = member.roles.cache
+      .filter((role) => role.id !== guild.id)
+      .map((role) => role.name)
+      .slice(0, 5);
+    return `${member.displayName} (pseudo: ${member.user.username}${roleNames.length ? `; rôles: ${roleNames.join(', ')}` : ''})`;
+  });
+
+  return {
+    roster,
+    allowedTargetUserIds: uniqueTargetIds,
+    targetCandidates: targetCandidates.map((item) => ({
+      id: item.member.id,
+      displayName: item.member.displayName,
+      username: item.member.user.username,
+    })),
+    ambiguousTarget: uniqueTargetIds.length > 1,
+  };
+}
+
+function buildDiscordContext(message, memberContext, channels) {
+  const resolvedTarget = findTargetChannel(message).channel;
+  const priorityChannels = [message.channel, resolvedTarget, ...message.mentions.channels.values()].filter(Boolean);
+  const selected = new Map(priorityChannels.map((channel) => [channel.id, channel]));
+  for (const channel of channels) {
+    if (selected.size >= 80) break;
+    selected.set(channel.id, channel);
+  }
+  const channelLines = [...selected.values()].map((channel) => {
+    const category = channel.parent?.name ? ` — catégorie ${channel.parent.name}` : '';
+    return `#${channel.name}${category}`;
+  });
+  const memberLines = memberContext.roster;
+  return [
+    '[CONTEXTE DISCORD FIABLE — utiliser ces informations, ne pas inventer]',
+    `Serveur : ${message.guild.name}`,
+    `Salon actuel : #${message.channel.name}`,
+    `Auteur : ${message.member?.displayName || message.author.username}`,
+    memberLines.length ? `Membres connus : ${memberLines.join(' | ')}` : 'Membres connus : aucun autre membre en cache.',
+    channelLines.length ? `Salons texte disponibles : ${channelLines.join(' | ')}` : 'Salons texte : aucun autre salon en cache.',
+    'Pour les noms de personnes, utilise uniquement les noms de cette liste. Si un nom est absent ou ambigu, demande une mention Discord ou une précision. Ne devine jamais un prénom, un pseudo ou un rôle.',
+    'Pour envoyer un message dans un autre salon, utilise son nom exact parmi les salons listés. Le bot résout le salon côté Discord et ne doit jamais inventer un salon.',
+    '[/CONTEXTE DISCORD FIABLE]',
+  ].join('\n');
+}
+
+async function handleAiMessage(message, settings) {
+  if (!message.guild || message.author.bot || !message.client.user) return;
+  if (!aiControl.isGloballyEnabled()) return;
+
+  const client = message.client;
+  const botId = client.user.id;
+  const botName = client.user.username || 'C0dBot';
+  const content = message.content || '';
+  const directMention = message.mentions.users.has(botId) || new RegExp(`<@!?${botId}>`).test(content);
+  const calledByName = hasBotName(content, botName);
+  const sessionActive = aiControl.isSessionActive(message.guild.id, message.channel.id);
+
+  // Une mention ou le nom du bot ouvre une session. Une fois ouverte, tous les
+  // messages du salon sont pris en compte jusqu'à /ia stop, « stop » ou expiration.
+  if (directMention || (!sessionActive && calledByName)) {
+    aiControl.startSession(message.guild.id, message.channel.id, message.author.id);
+  }
+  const active = aiControl.isSessionActive(message.guild.id, message.channel.id);
+  if (!active) return;
+
+  const addressedText = removeBotAddressing(content, botId, botName);
+  if (isStopPhrase(addressedText)) {
+    aiControl.stopSession(message.guild.id, message.channel.id);
+    await message.reply({ content: '🛑 D’accord, j’arrête la conversation dans ce salon. Tu peux la relancer avec `/ia parler` ou en me mentionnant.', allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+    return;
+  }
+
+  const member = message.member;
+  if (member?.communicationDisabledUntilTimestamp && member.communicationDisabledUntilTimestamp > Date.now()) return;
+
+  // Dans une session active, même « coucou » ou une réponse courte est une vraie entrée.
+  const text = addressedText || content.trim();
+  const send = (payload) => message.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+  if (!text) {
+    await send({ content: '👋 Je suis là ! Tu peux continuer à m’écrire directement dans ce salon, sans répéter mon nom.' });
+    return;
+  }
+
+  if (!ai.isConfigured()) {
+    if (ai.cooldownLeft(message.guild.id, message.author.id) === 0) {
+      ai.markUsed(message.guild.id, message.author.id);
+      await send({ content: '⚠️ L’IA n’est pas configurée : vérifie les clés API sur Render.' });
+    }
+    return;
+  }
+
+  if (ai.cooldownLeft(message.guild.id, message.author.id) > 0) {
+    await message.react('⏳').catch(() => null);
+    return;
+  }
+
+  const daily = ai.consumeDaily(message.guild.id);
+  if (!daily.ok) {
+    if (daily.firstNotice) await send({ content: '🛑 La limite de messages IA pour aujourd’hui est atteinte sur ce serveur. Reviens demain !' });
+    return;
+  }
+
+  ai.markUsed(message.guild.id, message.author.id);
+  aiControl.touchSession(message.guild.id, message.channel.id);
+
+  await message.channel.sendTyping().catch(() => null);
+  const typing = setInterval(() => message.channel.sendTyping().catch(() => null), 8000);
+
+  try {
+    const memberContext = await collectMembers(message);
+    const channels = getTextChannels(message.guild);
+    const discordContext = buildDiscordContext(message, memberContext, channels);
+    const contextualText = `${text}\n\n${discordContext}`;
+    const actionRequested = isActionRequest(text);
+
+    if (!actionRequested) {
+      const reply = await ai.askAi({
+        guild: message.guild,
+        channelId: message.channel.id,
+        authorName: member?.displayName || message.author.username,
+        text: contextualText,
+        persona: settings.aiPersona,
+        botName,
+      });
+      const [first, ...others] = ai.splitMessage(reply);
+      await send({ content: first || 'Je n’ai pas de réponse pour le moment.' });
+      for (const chunk of others) {
+        await message.channel.send({ content: chunk, allowedMentions: { parse: [] } }).catch(() => null);
+      }
+      return;
+    }
+
+    const result = await ai.askAiWithActions({
+      guild: message.guild,
+      channelId: message.channel.id,
+      authorName: member?.displayName || message.author.username,
+      text: contextualText,
+      persona: settings.aiPersona,
+      botName,
+    });
+
+    if (!result.action) {
+      await send({ content: result.reply || 'Tu peux me préciser ce que tu souhaites que je fasse ?' });
+      return;
+    }
+
+    // Une demande d'envoi vers un salon précis doit être résolue sans ambiguïté.
+    if (result.action.type === 'send_message') {
+      const target = findTargetChannel(message);
+      if (target.ambiguous) {
+        await send({ content: 'J’ai trouvé plusieurs salons possibles. Mentionne directement le salon avec # pour que je choisisse le bon.' });
+        return;
+      }
+      if (target.specified && !target.channel) {
+        await send({ content: 'Je n’arrive pas à identifier le salon demandé. Mentionne-le avec #nom-du-salon et je réessaierai.' });
+        return;
+      }
+      result.action.channelId = target.channel?.id || message.channel.id;
+    }
+
+    if (result.action.type === 'assign_role') {
+      if (memberContext.ambiguousTarget) {
+        await send({ content: 'J’ai trouvé plusieurs membres avec ce nom. Mentionne directement la bonne personne pour éviter de donner le rôle au mauvais membre.' });
+        return;
+      }
+      if (memberContext.allowedTargetUserIds.length !== 1) {
+        await send({ content: 'Je n’arrive pas à identifier ce membre avec certitude. Mentionne-le directement ou donne-moi son pseudo exact.' });
+        return;
+      }
+      // L’identifiant est résolu localement à partir du membre unique reconnu ;
+      // aucun ID utilisateur n’a besoin d’être inventé par le modèle.
+      result.action.userId = memberContext.allowedTargetUserIds[0];
+    }
+
+    const channelMap = new Map(channels.map((channel) => [channel.id, channel]));
+    const targetChannel = result.action.type === 'send_message'
+      ? channelMap.get(result.action.channelId)
+      : message.channel;
+    const targetChannelName = targetChannel?.name || message.channel.name;
+    const targetMember = result.action.type === 'assign_role'
+      ? memberContext.targetCandidates.find((candidate) => candidate.id === memberContext.allowedTargetUserIds[0])
+      : null;
+    const targetUserName = targetMember?.displayName || targetMember?.username || null;
+    const confirmation = aiActions.createConfirmation({
+      action: result.action,
+      guildId: message.guild.id,
+      channelId: message.channel.id,
+      targetChannelName,
+      targetUserName,
+      requestedBy: message.author.id,
+      mentionedUserIds: memberContext.allowedTargetUserIds,
+      allowedChannelIds: channels.map((channel) => channel.id),
+      replyText: result.reply,
+    });
+
+    if (confirmation) {
+      await send(confirmation);
+    } else {
+      await send({ content: result.reply || 'Je n’ai pas pu préparer cette action. Reformule ta demande.' });
+    }
+  } catch (err) {
+    if (err instanceof ai.AiError) {
+      await send({ content: err.userMessage });
+    } else {
+      console.error('[ia] Erreur inattendue :', err);
+      await send({ content: '❌ Une erreur est survenue avec l’IA.' });
+    }
+  } finally {
+    clearInterval(typing);
+  }
+}
+
+module.exports = { handleAiMessage, isActionRequest };
