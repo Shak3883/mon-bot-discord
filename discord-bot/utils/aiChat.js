@@ -7,6 +7,7 @@
 const ai = require('./ai');
 const aiControl = require('./aiControl');
 const aiActions = require('./aiActions');
+const aiCommandRunner = require('./aiCommandRunner');
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -232,12 +233,18 @@ function buildDiscordContext(message, memberContext, channels) {
     return `#${channel.name}${category}`;
   });
   const memberLines = memberContext.roster;
+  const roleLines = [...message.guild.roles.cache.values()]
+    .filter((role) => role.id !== message.guild.id && !role.managed)
+    .sort((a, b) => b.position - a.position)
+    .slice(0, 60)
+    .map((role) => role.name);
   return [
     '[CONTEXTE DISCORD FIABLE — utiliser ces informations, ne pas inventer]',
     `Serveur : ${message.guild.name}`,
     `Salon actuel : #${message.channel.name}`,
     `Auteur : ${message.member?.displayName || message.author.username}`,
     memberLines.length ? `Membres connus : ${memberLines.join(' | ')}` : 'Membres connus : aucun autre membre en cache.',
+    roleLines.length ? `Rôles existants : ${roleLines.join(' | ')}` : 'Rôles existants : aucun rôle personnalisé en cache.',
     channelLines.length ? `Salons texte disponibles : ${channelLines.join(' | ')}` : 'Salons texte : aucun autre salon en cache.',
     'Pour les noms de personnes, utilise uniquement les noms de cette liste. Si un nom est absent ou ambigu, demande une mention Discord ou une précision. Ne devine jamais un prénom, un pseudo ou un rôle.',
     'Pour envoyer un message dans un autre salon, utilise son nom exact parmi les salons listés. Le bot résout le salon côté Discord et ne doit jamais inventer un salon.',
@@ -313,25 +320,10 @@ async function handleAiMessage(message, settings) {
     const channels = getTextChannels(message.guild);
     const discordContext = buildDiscordContext(message, memberContext, channels);
     const contextualText = `${text}\n\n${discordContext}`;
-    const actionRequested = isActionRequest(text);
+    const commandCatalog = aiCommandRunner.buildCommandCatalog(client, member);
 
-    if (!actionRequested) {
-      const reply = await ai.askAi({
-        guild: message.guild,
-        channelId: message.channel.id,
-        authorName: member?.displayName || message.author.username,
-        text: contextualText,
-        persona: settings.aiPersona,
-        botName,
-      });
-      const [first, ...others] = ai.splitMessage(reply);
-      await send({ content: first || 'Je n’ai pas de réponse pour le moment.' });
-      for (const chunk of others) {
-        await message.channel.send({ content: chunk, allowedMentions: { parse: [] } }).catch(() => null);
-      }
-      return;
-    }
-
+    // L'IA reçoit le catalogue réel des commandes à chaque tour. Elle peut donc
+    // choisir une commande existante au lieu de prétendre faire le travail elle-même.
     const result = await ai.askAiWithActions({
       guild: message.guild,
       channelId: message.channel.id,
@@ -339,14 +331,144 @@ async function handleAiMessage(message, settings) {
       text: contextualText,
       persona: settings.aiPersona,
       botName,
+      commandCatalog,
     });
 
     if (!result.action) {
-      await send({ content: result.reply || 'Tu peux me préciser ce que tu souhaites que je fasse ?' });
+      await send({ content: result.reply || 'Je suis là. Dis-moi ce que tu veux faire.' });
       return;
     }
 
-    // Une demande d'envoi vers un salon précis doit être résolue sans ambiguïté.
+    // Compatibilité : si le modèle choisit encore une ancienne action directe,
+    // on la redirige vers la commande native équivalente quand elle existe.
+    if (result.action.type === 'send_message') {
+      const target = findTargetChannel(message);
+      if (target.ambiguous) {
+        await send({ content: 'J’ai trouvé plusieurs salons possibles. Mentionne directement le bon salon avec #.' });
+        return;
+      }
+      if (target.specified && !target.channel) {
+        await send({ content: 'Je n’arrive pas à identifier le salon demandé. Mentionne-le avec #nom-du-salon.' });
+        return;
+      }
+      let targetChannel = target.channel || null;
+      const requestedChannelName = String(result.action.channelName || '').trim().replace(/^#/, '');
+      if (!targetChannel && requestedChannelName) {
+        const normalizedRequested = normalizeText(requestedChannelName);
+        const channelMatches = getTextChannels(message.guild).filter((channel) => normalizeText(channel.name.replace(/-/g, ' ')) === normalizedRequested || normalizeText(channel.name) === normalizedRequested);
+        if (channelMatches.length === 1) targetChannel = channelMatches[0];
+        else if (channelMatches.length > 1) {
+          await send({ content: 'Plusieurs salons correspondent à ce nom. Mentionne le bon salon avec #.' });
+          return;
+        } else {
+          await send({ content: `Je ne trouve pas le salon « ${requestedChannelName} ». Mentionne-le avec #.` });
+          return;
+        }
+      }
+      result.action = {
+        type: 'run_command',
+        name: 'say',
+        subcommand: null,
+        options: {
+          message: String(result.action.content || ''),
+          ...(targetChannel && targetChannel.id !== message.channel.id ? { salon: targetChannel.id } : {}),
+        },
+      };
+    } else if (result.action.type === 'assign_role') {
+      if (memberContext.ambiguousTarget || memberContext.allowedTargetUserIds.length !== 1) {
+        await send({ content: 'Je ne peux pas identifier ce membre avec certitude. Mentionne la bonne personne ou précise son pseudo exact.' });
+        return;
+      }
+      result.action = {
+        type: 'run_command',
+        name: 'role',
+        subcommand: 'ajouter',
+        options: {
+          membre: memberContext.allowedTargetUserIds[0],
+          role: String(result.action.roleName || ''),
+        },
+      };
+    } else if (result.action.type === 'set_slowmode') {
+      result.action = {
+        type: 'run_command',
+        name: 'slowmode',
+        subcommand: null,
+        options: { secondes: Number(result.action.seconds) },
+      };
+    }
+
+    // Commande native du bot : /8ball, /dm-say, /sondage, /userinfo, etc.
+    if (result.action.type === 'run_command') {
+      let prepared;
+      try {
+        prepared = await aiCommandRunner.prepareCommand({
+          client,
+          guild: message.guild,
+          member,
+          action: result.action,
+        });
+      } catch (commandError) {
+        await send({ content: `🤖 ${String(commandError.message || commandError).slice(0, 1700)}` });
+        return;
+      }
+      const action = {
+        type: 'run_command',
+        name: prepared.name,
+        subcommand: prepared.subcommand,
+        options: prepared.serializedOptions,
+      };
+
+      if (aiCommandRunner.isConfirmationRequired(action)) {
+        const summary = aiCommandRunner.formatCommandSummary(prepared);
+        const confirmation = aiActions.createCommandConfirmation({
+          action,
+          summary,
+          guildId: message.guild.id,
+          channelId: message.channel.id,
+          requestedBy: message.author.id,
+          replyText: result.reply,
+        });
+        if (!confirmation) {
+          await send({ content: '❌ Je n’ai pas réussi à préparer la confirmation de cette commande.' });
+          return;
+        }
+        await send(confirmation);
+        return;
+      }
+
+      let execution;
+      try {
+        execution = await aiCommandRunner.executeCommand({
+          client,
+          guild: message.guild,
+          user: message.author,
+          member,
+          channel: message.channel,
+          action,
+        });
+      } catch (commandError) {
+        await send({ content: `❌ La commande n’a pas pu être exécutée : ${String(commandError.message || commandError).slice(0, 1500)}` });
+        return;
+      }
+      if (result.reply) await send({ content: result.reply });
+      const responses = execution.responses.length
+        ? execution.responses
+        : [{ content: `✅ La commande /${prepared.name} a été exécutée.` }];
+      for (const payload of responses) {
+        await message.reply({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } }).catch((sendError) => {
+          console.warn(`[ia] Impossible d’afficher le résultat de /${prepared.name} :`, sendError.message);
+        });
+      }
+      ai.rememberCommandResult({
+        guildId: message.guild.id,
+        channelId: message.channel.id,
+        commandName: `${prepared.name}${prepared.subcommand ? ` ${prepared.subcommand}` : ''}`,
+        responses,
+      });
+      return;
+    }
+
+    // Actions Discord directes conservées du système IA précédent.
     if (result.action.type === 'send_message') {
       const target = findTargetChannel(message);
       if (target.ambiguous) {
@@ -369,8 +491,6 @@ async function handleAiMessage(message, settings) {
         await send({ content: 'Je n’arrive pas à identifier ce membre avec certitude. Mentionne-le directement ou donne-moi son pseudo exact.' });
         return;
       }
-      // L’identifiant est résolu localement à partir du membre unique reconnu ;
-      // aucun ID utilisateur n’a besoin d’être inventé par le modèle.
       result.action.userId = memberContext.allowedTargetUserIds[0];
     }
 

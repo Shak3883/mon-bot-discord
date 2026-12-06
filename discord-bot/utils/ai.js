@@ -97,7 +97,7 @@ function buildSystemPrompt({ botName, guildName, persona }) {
     '- Plusieurs membres peuvent te parler : leurs messages commencent par « Pseudo : ». Ne mets jamais ce préfixe dans tes réponses.',
     '- Un contexte Discord fiable peut être joint aux messages : il contient des noms et pseudos de membres, leurs rôles et les salons existants. Utilise-le pour reconnaître les personnes et les salons. N’invente jamais un prénom, un pseudo, un rôle ou un salon ; si plusieurs personnes correspondent, demande une précision.',
     '- Reste concis (quelques phrases, moins de 1500 caractères) sauf si on te demande du détail. Tu peux utiliser le markdown de Discord (gras, listes, blocs de code).',
-    '- Tu n\'as pas accès à internet ni aux fichiers du serveur : n\'invente pas d\'informations et dis-le quand tu ne sais pas.',
+    '- Tu n\'as pas accès à internet ni aux fichiers du serveur : n\'invente pas d\'informations et dis-le quand tu ne sais pas. Tu peux toutefois utiliser les commandes Discord autorisées qui te sont fournies dans le catalogue.',
     '- Refuse poliment les demandes dangereuses, illégales, haineuses ou sexuellement explicites.',
     '- N\'écris jamais @everyone, @here ni de mentions de rôles.',
   ];
@@ -138,6 +138,43 @@ function getHistory(key) {
 
 function clearHistory(guildId, channelId) {
   histories.delete(`${guildId}-${channelId}`);
+}
+
+
+function summarizeCommandResponses(responses = []) {
+  const lines = [];
+  for (const payload of responses) {
+    if (!payload) continue;
+    if (typeof payload === 'string') {
+      lines.push(payload);
+      continue;
+    }
+    if (payload.content) lines.push(String(payload.content));
+    for (const rawEmbed of payload.embeds || []) {
+      let embed = rawEmbed;
+      try { embed = rawEmbed?.toJSON ? rawEmbed.toJSON() : rawEmbed; } catch { /* ignore embed serialization errors */ }
+      if (embed?.title) lines.push(String(embed.title));
+      if (embed?.description) lines.push(String(embed.description));
+      for (const field of embed?.fields || []) {
+        if (field?.name) lines.push(String(field.name));
+        if (field?.value) lines.push(String(field.value));
+      }
+    }
+  }
+  return lines.join('\n').replace(/\s+/g, ' ').trim().slice(0, 1200);
+}
+
+/** Ajoute le vrai résultat d'une commande exécutée au contexte de la conversation. */
+function rememberCommandResult({ guildId, channelId, commandName, responses = [], status = 'exécutée' }) {
+  if (!guildId || !channelId || !commandName) return;
+  const history = getHistory(`${guildId}-${channelId}`);
+  const summary = summarizeCommandResponses(responses);
+  history.messages.push({
+    role: 'assistant',
+    content: `[Commande /${commandName} ${status}]${summary ? ` Résultat : ${summary}` : ''}`,
+  });
+  history.messages = history.messages.slice(-MAX_HISTORY);
+  history.updatedAt = Date.now();
 }
 
 function enqueue(key, task) {
@@ -279,11 +316,21 @@ function askAi({ guild, channelId, authorName, text, persona, botName }) {
 const ACTION_SYSTEM_PROMPT = [
   '',
   'CAPACITÉ D’ACTIONS DISCORD :',
-  'Tu peux proposer UNE seule action uniquement si la demande actuelle demande clairement à C0dBot d’effectuer une modification ou un envoi sur Discord.',
+  'Tu peux proposer UNE seule action uniquement si la demande actuelle demande clairement à C0dBot d’effectuer une action Discord ou d’utiliser une commande existante.',
   'Ne confonds jamais une discussion, une question, une salutation ou une demande d’explication avec une demande d’action.',
   'Pour une réponse normale, réponds en texte normal sans JSON.',
   'Pour une action demandée explicitement, réponds uniquement avec un objet JSON valide : {"reply":"annonce courte de ce que tu proposes","action":{"type":"..."}}.',
-  'Actions autorisées :',
+  'Tu peux aussi lancer une commande existante du bot avec cette forme JSON : {"reply":"courte phrase","action":{"type":"run_command","name":"nom-exact","subcommand":null,"options":{}}}.',
+  'Pour run_command, utilise uniquement les commandes présentes dans le CATALOGUE DE COMMANDES fourni plus bas. Recopie exactement le nom de commande et les noms d’options.',
+  'PRIORITÉ ABSOLUE : si une commande existante du catalogue permet de réaliser la demande, appelle cette commande avec run_command plutôt que d’imiter son résultat ou d’inventer une action équivalente.',
+  'Pour publier un message via le bot, utilise toujours /say. Pour envoyer un message privé à une personne, utilise /dm-say ou /role-say. Pour attribuer ou retirer un rôle, utilise /role ajouter ou /role retirer. Pour changer le pseudo, utilise /pseudo. Pour le mode lent, utilise /slowmode. N’utilise pas les actions directes équivalentes si la commande native figure dans le catalogue.',
+  'Quand l’utilisateur demande une commande de jeu ou une commande simple (ex. « lance la boule », « fais tourner la 8ball », « lance un dé », « montre l’avatar »), choisis la commande existante et exécute-la au lieu de simuler son résultat dans le texte.',
+  'Exemple obligatoire : « fais tourner la 8ball et demande si demain j’aurai de la chance » => action {"type":"run_command","name":"8ball","options":{"question":"Est-ce que demain j’aurai de la chance ?"}}.',
+  'Pour une commande qui nécessite des informations manquantes, ne lance rien : réponds normalement et demande uniquement les paramètres manquants.',
+  'Ne fabrique jamais un pseudo, un utilisateur, un rôle, un salon ou un identifiant. Utilise uniquement le contexte Discord vérifié et les noms/options réellement disponibles.',
+  'Les commandes marquées [confirmation requise] seront soumises à un bouton de confirmation par le bot. N’affirme jamais que l’action est faite avant son exécution.',
+  'Les commandes qui ne sont pas dans le catalogue, notamment les opérations destructrices de serveur, ne doivent jamais être appelées par l’IA.',
+  'Actions directes autorisées uniquement lorsqu’aucune commande native équivalente n’est disponible dans le catalogue :',
   '- create_text_channel : {"type":"create_text_channel","name":"nom-du-salon","category":"nom exact de catégorie" (optionnel)}.',
   '- create_category : {"type":"create_category","name":"nom de catégorie"}.',
   '- create_role : {"type":"create_role","name":"nom du rôle","color":"#RRGGBB" (optionnel)}. Le rôle aura zéro permission spéciale.',
@@ -308,9 +355,10 @@ function parseActionEnvelope(raw) {
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed.reply === 'string') {
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && (typeof parsed.reply === 'string' || (parsed.action && typeof parsed.action === 'object'))) {
         return {
-          reply: parsed.reply.slice(0, 1800),
+          reply: typeof parsed.reply === 'string' ? parsed.reply.slice(0, 1800) : '',
           action: parsed.action && typeof parsed.action === 'object' ? parsed.action : null,
         };
       }
@@ -325,7 +373,7 @@ function parseActionEnvelope(raw) {
  * Variante conversationnelle qui autorise uniquement les actions listées dans le prompt.
  * L’exécution reste séparée et nécessite une confirmation Discord explicite.
  */
-function askAiWithActions({ guild, channelId, authorName, text, persona, botName }) {
+function askAiWithActions({ guild, channelId, authorName, text, persona, botName, commandCatalog = '' }) {
   const key = `${guild.id}-${channelId}`;
   return enqueue(key, async () => {
     const history = getHistory(key);
@@ -335,7 +383,7 @@ function askAiWithActions({ guild, channelId, authorName, text, persona, botName
 
     try {
       const raw = await callWithFallback({
-        system: `${buildSystemPrompt({ botName, guildName: guild.name, persona })}\n\n${ACTION_SYSTEM_PROMPT}`,
+        system: `${buildSystemPrompt({ botName, guildName: guild.name, persona })}\n\n${ACTION_SYSTEM_PROMPT}\n\n${commandCatalog ? `CATALOGUE DE COMMANDES :\n${commandCatalog}` : ''}`,
         messages: normalize(history.messages),
       });
       const result = parseActionEnvelope(raw);
@@ -375,5 +423,6 @@ module.exports = {
   askAi,
   askAiWithActions,
   clearHistory,
+  rememberCommandResult,
   splitMessage,
 };

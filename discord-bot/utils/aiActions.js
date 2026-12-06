@@ -104,6 +104,43 @@ function createConfirmation({
   };
 }
 
+
+function createCommandConfirmation({ action, summary, guildId, channelId, requestedBy, replyText = '' }) {
+  if (!action || action.type !== 'run_command' || !action.name || !summary) return null;
+  const cleanAction = {
+    type: 'run_command',
+    name: String(action.name).slice(0, 80),
+    subcommand: action.subcommand ? String(action.subcommand).slice(0, 80) : null,
+    options: action.options && typeof action.options === 'object' && !Array.isArray(action.options)
+      ? action.options
+      : {},
+  };
+
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 9)}`;
+  pending.set(id, {
+    action: cleanAction,
+    kind: 'command',
+    guildId,
+    channelId,
+    requestedBy,
+    expiresAt: Date.now() + ACTION_TTL_MS,
+  });
+
+  const timer = setTimeout(() => pending.delete(id), ACTION_TTL_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`ai_action_confirm:${id}`).setLabel('Confirmer').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`ai_action_cancel:${id}`).setLabel('Annuler').setStyle(ButtonStyle.Secondary),
+  );
+
+  return {
+    content: `🤖 ${safeText(replyText || 'Je peux lancer cette commande.', 700)}\n\n⚙️ **Commande à exécuter :**\n${summary}\n\nVérifie les paramètres. Cette proposition expire dans 90 secondes ; seule la personne qui l’a demandée peut la confirmer.`,
+    components: [row],
+    allowedMentions: { parse: [] },
+  };
+}
+
 async function requirePermission(interaction, permission) {
   const guild = interaction.guild;
   const actor = await guild.members.fetch(interaction.user.id);
@@ -147,6 +184,9 @@ async function executeAction(interaction, item) {
     }
 
     const actor = await guild.members.fetch(interaction.user.id);
+    if (!actor.permissions.has(PermissionFlagsBits.Administrator)) {
+      throw new Error('La publication par /say est réservée aux administrateurs de ce serveur.');
+    }
     const botMember = guild.members.me || await guild.members.fetch(interaction.client.user.id);
     const actorPermissions = channel.permissionsFor(actor);
     const botPermissions = channel.permissionsFor(botMember);
@@ -252,6 +292,15 @@ async function handleButton(interaction) {
   }
   if (kind === 'ai_action_cancel') {
     pending.delete(id);
+    if (item.action?.type === 'run_command') {
+      require('./ai').rememberCommandResult({
+        guildId: item.guildId,
+        channelId: item.channelId,
+        commandName: `${item.action.name}${item.action.subcommand ? ` ${item.action.subcommand}` : ''}`,
+        responses: ['L’utilisateur a annulé la confirmation.'],
+        status: 'annulée',
+      });
+    }
     return interaction.update({ content: '↩️ Action annulée.', components: [] });
   }
   if (!aiControl.isGloballyEnabled()) {
@@ -263,6 +312,42 @@ async function handleButton(interaction) {
   await interaction.deferUpdate();
   try {
     if (!interaction.guild || interaction.guild.id !== item.guildId) throw new Error('Cette action ne correspond plus au serveur d’origine.');
+    if (item.channelId && interaction.channelId !== item.channelId) throw new Error('Cette confirmation doit être utilisée dans le salon où C0dBot a proposé l’action.');
+
+    if (item.action?.type === 'run_command') {
+      const runner = require('./aiCommandRunner');
+      const member = await interaction.guild.members.fetch(interaction.user.id);
+      const result = await runner.executeCommand({
+        client: interaction.client,
+        guild: interaction.guild,
+        user: interaction.user,
+        member,
+        channel: interaction.channel,
+        action: item.action,
+      });
+
+      const responses = result.responses.length
+        ? result.responses
+        : [{ content: `✅ La commande /${result.prepared.name} a été exécutée.` }];
+      for (const payload of responses) {
+        await interaction.channel.send(payload).catch((sendError) => {
+          console.warn('[ia] Impossible d’afficher le résultat de la commande IA :', sendError.message);
+        });
+      }
+      require('./ai').rememberCommandResult({
+        guildId: item.guildId,
+        channelId: item.channelId,
+        commandName: `${result.prepared.name}${result.prepared.subcommand ? ` ${result.prepared.subcommand}` : ''}`,
+        responses,
+      });
+      await interaction.editReply({
+        content: `✅ Commande **/${result.prepared.name}${result.prepared.subcommand ? ` ${result.prepared.subcommand}` : ''}** exécutée.`,
+        components: [],
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
     const result = await executeAction(interaction, item);
     await interaction.editReply({ content: `✅ ${result}`, components: [], allowedMentions: { parse: [] } });
   } catch (error) {
@@ -274,4 +359,4 @@ function clearPending() {
   pending.clear();
 }
 
-module.exports = { createConfirmation, handleButton, clearPending };
+module.exports = { createConfirmation, createCommandConfirmation, handleButton, clearPending };
