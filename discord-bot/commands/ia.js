@@ -74,7 +74,7 @@ module.exports = {
       }
       aiControl.startSession(guildId, interaction.channelId, interaction.user.id);
       return interaction.reply({
-        content: `✅ **C0dBot est à l’écoute dans ${interaction.channel}.** Il répondra quand quelqu’un le mentionne, écrit son nom **${interaction.client.user.username}** ou répond à l’un de ses messages. Les autres conversations restent tranquilles. Utilise \`/ia stop\` pour arrêter dans ce salon.`,
+        content: `✅ **C0dBot est à l’écoute dans ${interaction.channel}.** Tu peux maintenant écrire normalement : il répondra à chaque message dans ce salon sans que tu répètes son nom. Utilise \`/ia stop\` pour arrêter la conversation.`,
         ephemeral: true,
       });
     }
