@@ -18,7 +18,9 @@ const DEFAULTS = {
   suggestionsChannelId: null, // où /suggestion poste les suggestions
   bugsChannelId: null, // où /bug envoie les rapports de bug
   minAccountAgeMs: 0, // 0 = désactivé. Sinon, les comptes plus jeunes que ça sont kick à l'arrivée.
-  allowedLinks: [], // domaines autorisés dans les messages (ex: "youtube.com"). Vide = aucun filtre de lien.
+  // Deux listes indépendantes pour les liens dans les messages :
+  allowedLinks: [], // liste BLANCHE : si elle contient au moins un domaine, SEULS ces domaines sont autorisés (tout le reste est supprimé)
+  blockedLinks: [], // liste NOIRE : ces domaines précis sont toujours supprimés, même si la liste blanche est vide/désactivée
   shopRoles: [], // boutique /boutique : [{ roleId, price }]
 };
 
