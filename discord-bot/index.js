@@ -3,10 +3,13 @@
 
 const fs = require('fs');
 const path = require('path');
-const { Client, GatewayIntentBits, Collection, Partials } = require('discord.js');
+const { Client, GatewayIntentBits, Collection, Partials, ActivityType } = require('discord.js');
 const config = require('./config');
 const { startKeepAliveServer } = require('./server');
 const { syncAllGuildCommands, syncGuildCommands } = require('./utils/commandSync');
+const { listAll: listTempbans, removeTempban } = require('./utils/tempbanStore');
+const { listActive: listActiveGiveaways } = require('./utils/giveawayStore');
+const { endGiveaway } = require('./utils/giveaway');
 
 if (!config.token || !config.clientId) {
   console.error(
@@ -49,6 +52,32 @@ for (const file of fs.readdirSync(eventsPath).filter((f) => f.endsWith('.js'))) 
   }
 }
 
+// --- Vérifications périodiques : tempbans et giveaways arrivés à échéance ---
+async function checkTempbans() {
+  const now = Date.now();
+  for (const { guildId, userId, unbanAt } of listTempbans()) {
+    if (now < unbanAt) continue;
+    try {
+      const guild = await client.guilds.fetch(guildId);
+      await guild.members.unban(userId, 'Durée du bannissement temporaire écoulée').catch(() => null);
+      console.log(`⏳ Débanni automatiquement : ${userId} sur ${guild.name}`);
+    } catch (err) {
+      console.error('[tempban] Erreur lors du déban automatique :', err.message);
+    } finally {
+      removeTempban(guildId, userId);
+    }
+  }
+}
+
+async function checkGiveaways() {
+  const now = Date.now();
+  for (const giveaway of listActiveGiveaways()) {
+    if (now >= giveaway.endsAt) {
+      await endGiveaway(client, giveaway.messageId).catch((err) => console.error('[giveaway] Erreur :', err.message));
+    }
+  }
+}
+
 // Au démarrage, on retire les anciennes commandes globales puis on publie
 // les commandes immédiatement sur chacun des serveurs où le bot est présent.
 client.once('ready', async () => {
@@ -58,6 +87,16 @@ client.once('ready', async () => {
   } catch (error) {
     console.error('❌ Erreur pendant la synchronisation des commandes :', error);
   }
+
+  client.user.setActivity('Beat a Beast', { type: ActivityType.Watching });
+
+  // Si un ban temporaire ou un giveaway est arrivé à échéance pendant que le bot
+  // était hors ligne (redémarrage, etc.), on le traite tout de suite...
+  await checkTempbans();
+  await checkGiveaways();
+  // ...puis on revérifie régulièrement.
+  setInterval(checkTempbans, 60 * 1000);
+  setInterval(checkGiveaways, 30 * 1000);
 });
 
 // Quand le bot rejoint un nouveau serveur, ses commandes y sont publiées automatiquement.
@@ -66,7 +105,7 @@ client.on('guildCreate', async (guild) => {
     await syncGuildCommands(guild.id);
     console.log(`🎉 Commandes activées sur le nouveau serveur : ${guild.name}`);
   } catch (error) {
-    console.error(`❌ Impossible d’activer les commandes sur ${guild.name} :`, error);
+    console.error(`❌ Impossible d'activer les commandes sur ${guild.name} :`, error);
   }
 });
 
