@@ -13,7 +13,7 @@ const { getSettings } = require('../utils/settingsStore');
 
 module.exports = {
   data: new SlashCommandBuilder()
-    .setName('ticket-setup')
+    .setName('Config-Tickets')
     .setDescription('Poste le panneau pour ouvrir des tickets dans un salon')
     .addChannelOption((opt) =>
       opt
