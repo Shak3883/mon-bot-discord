@@ -81,6 +81,58 @@ function hasDefaultPermission(data, member) {
   }
 }
 
+// Niveau d'accès IA calculé automatiquement depuis la position du rôle le plus élevé.
+// On ignore @everyone et les rôles gérés par des intégrations/bots pour éviter de fausser le classement.
+function getAiRoleLevel(member, guild) {
+  if (!member || !guild) return 0;
+  if (member.id === guild.ownerId) return 4;
+
+  const rankedRoles = [...guild.roles.cache.values()]
+    .filter((role) => role.id !== guild.id && !role.managed)
+    .sort((a, b) => b.position - a.position);
+
+  if (!rankedRoles.length) return 0;
+  const highestMemberRole = member.roles?.highest;
+  if (!highestMemberRole || highestMemberRole.id === guild.id) return 0;
+
+  const index = rankedRoles.findIndex((role) => role.id === highestMemberRole.id);
+  if (index < 0) return 0;
+
+  // Le haut de la hiérarchie débloque progressivement davantage de commandes.
+  const percentile = 1 - (index / Math.max(1, rankedRoles.length));
+  if (percentile >= 0.75) return 3;
+  if (percentile >= 0.50) return 2;
+  if (percentile >= 0.25) return 1;
+  return 0;
+}
+
+// Niveau minimal requis pour proposer une commande à l'IA.
+// Les commandes dangereuses restent bloquées, même pour les rôles les plus hauts.
+const COMMAND_ROLE_LEVEL = {
+  // Niveau 0 : commandes simples, jeux et informations.
+  '8ball': 0, blague: 0, pileouface: 0, de: 0, calin: 0, gifle: 0,
+  avatar: 0, serverinfo: 0, userinfo: 0, rank: 0, classement: 0,
+  daily: 0, balance: 0, boutique: 0, meme: 0, jeu: 0, ping: 0,
+  help: 0, quiz: 0, 'devine-le-nombre': 0, resume: 0,
+
+  // Niveau 1 : interactions et demandes simples au serveur.
+  suggestion: 1, sondage: 1, rappel: 1, 'recherche-web': 1,
+
+  // Niveau 2 : publications et gestion légère.
+  say: 2, annonce: 2, embed: 2, patchnotes: 2,
+  pseudo: 2, 'roles-reaction': 2,
+
+  // Niveau 3 : actions sensibles ou ciblées.
+  'dm-say': 3, 'role-say': 3, role: 3, 'role-temp': 3,
+  slowmode: 3, lock: 3, unlock: 3, warn: 3, warnings: 3,
+  mute: 3, unmute: 3, giveaway: 3, 'ticket-setup': 3, pay: 3,
+};
+
+function hasRoleLevelForCommand(name, member, guild) {
+  const requiredLevel = COMMAND_ROLE_LEVEL[name] ?? 0;
+  return getAiRoleLevel(member, guild) >= requiredLevel;
+}
+
 function describeOptions(options = []) {
   // Format compact (chaque caractère compte sur un quota gratuit) : nom*:type = obligatoire, nom?:type = facultatif.
   return options
@@ -112,7 +164,7 @@ function buildCommandCatalog(client, member) {
     if (BLOCKED_COMMANDS.has(name)) continue;
     const command = client?.commands?.get(name);
     const data = commandData(command);
-    if (!data || !hasDefaultPermission(data, member)) continue;
+    if (!data || !hasDefaultPermission(data, member) || !hasRoleLevelForCommand(name, member, member?.guild)) continue;
 
     const options = Array.isArray(data.options) ? data.options : [];
     const subcommands = options.filter((option) => option.type === 1);
@@ -140,7 +192,14 @@ function buildCommandCatalog(client, member) {
     '« DM / écris en privé à ... » => /dm-say ; « poste/envoie dans #salon » => /say ; « crée un sondage » => /sondage ; « change le pseudo » => /pseudo ; « donne/retire le rôle » => /role ajouter|retirer ; « rôle temporaire » => /role-temp ; « cherche sur Internet / fais une recherche Web » => /recherche-web.',
   ].join(' ');
 
-  return `${aliases}\nNotation : nom*:type = obligatoire, nom?:type = facultatif ; membre/salon/rôle = nom exact, pseudo ou mention. Commandes disponibles (n’utilise que celles-ci) :\n${lines.join('\n')}`;
+  const roleLevel = getAiRoleLevel(member, member?.guild);
+  const levels = [
+    'Niveau IA 1/4 : commandes simples.',
+    'Niveau IA 2/4 : interactions et demandes au serveur.',
+    'Niveau IA 3/4 : publications et gestion légère.',
+    'Niveau IA 4/4 : actions sensibles et ciblées.',
+  ];
+  return `PUISSANCE SELON LE RÔLE DISCORD : ${levels[roleLevel]} Le niveau est calculé automatiquement avec la position du rôle le plus élevé du membre.\n${aliases}\nNotation : nom*:type = obligatoire, nom?:type = facultatif ; membre/salon/rôle = nom exact, pseudo ou mention. Commandes disponibles (n’utilise que celles-ci) :\n${lines.join('\n')}`;
 }
 
 function getDefinitions(data, subcommand) {
@@ -323,6 +382,10 @@ async function prepareCommand({ client, guild, member, action }) {
   if (!command || !data) throw new Error(`La commande /${name} est introuvable dans le bot.`);
   if (!hasDefaultPermission(data, member)) {
     throw new Error(`Tu n’as pas les permissions nécessaires pour utiliser /${name}.`);
+  }
+  if (!hasRoleLevelForCommand(name, member, guild)) {
+    const requiredLevel = COMMAND_ROLE_LEVEL[name] ?? 0;
+    throw new Error(`Cette commande est trop puissante pour ton rôle actuel. Il faut atteindre le niveau de rôle IA ${requiredLevel + 1}/4 (plus ton rôle est haut dans la liste Discord, plus tu débloques de commandes).`);
   }
 
   const subcommand = action.subcommand ? String(action.subcommand).toLowerCase() : null;
