@@ -76,10 +76,10 @@ module.exports = {
   ai: aiSettings(),
 
   // --- Vocal : voix de synthèse gratuite (Edge TTS) ---
-  // VOICE_TTS_VOICE change la voix (ex. fr-FR-HenriNeural). Si tu n'entends rien en vocal, mets VOICE_TTS_MODE=mp3.
+  // C0DBOT_TTS_VOICE change la voix. Si tu n'entends rien en vocal, mets VOICE_TTS_MODE=mp3.
   voice: {
-    // Voix française standard masculine par défaut ; modifiable avec VOICE_TTS_VOICE sur Render.
-    voice: process.env.VOICE_TTS_VOICE || 'fr-FR-HenriNeural',
+    // Voix française masculine. L’ancien VOICE_TTS_VOICE est volontairement ignoré pour ne pas réactiver Denise.
+    voice: process.env.C0DBOT_TTS_VOICE || 'fr-FR-HenriNeural',
     mode: process.env.VOICE_TTS_MODE === 'mp3' ? 'mp3' : 'opus',
     // La même clé Groq suffit pour transcrire la voix et pour l'IA.
     speechApiKey: process.env.GROQ_API_KEY || process.env.GROQ_SPEECH_API_KEY || null,
