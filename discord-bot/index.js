@@ -115,5 +115,5 @@ client.on('guildCreate', async (guild) => {
   }
 });
 
-startKeepAliveServer();
+startKeepAliveServer(client);
 client.login(config.token);
