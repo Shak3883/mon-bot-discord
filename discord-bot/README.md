@@ -311,8 +311,9 @@ La reconnaissance vocale utilise `GROQ_API_KEY` avec Whisper Large V3 Turbo. Auc
 **Important :** `@discordjs/voice` 0.19.x pour la réception audio nécessite Node.js 24.17 ou supérieur. La configuration `engines.node` du projet est réglée en conséquence. `prism-media` et `opusscript` servent à décoder l'audio reçu.
 
 Réglages facultatifs sur Render :
-- `VOICE_TTS_VOICE` : voix de synthèse, défaut `fr-FR-HenriNeural` (masculine). `fr-FR-DeniseNeural` permet de revenir à l'ancienne voix féminine.
+- `C0DBOT_TTS_VOICE` : voix de synthèse, défaut `fr-FR-HenriNeural` (masculine). L'ancien réglage `VOICE_TTS_VOICE` est ignoré pour éviter de réactiver une voix féminine déjà enregistrée sur Render.
 - `VOICE_TTS_MODE=mp3` si le mode audio Opus par défaut ne fonctionne pas (ffmpeg est alors utilisé).
+- `VOICE_DEBUG=true` active les traces détaillées de connexion audio dans les logs Render.
 - `GROQ_STT_MODEL` : modèle de transcription, défaut `whisper-large-v3-turbo`.
 
 ## 15. Recherche sur le Web (`/recherche-web`)
